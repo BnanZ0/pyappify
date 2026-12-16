@@ -626,7 +626,7 @@ pub fn recover(root: &Path) -> Result<bool> {
     if !task.exists() {
         return Ok(false);
     }
-    // The detached migration worker holds this file exclusively through the probe.
+    // The detached worker owns recovery until the root launcher is replaced.
     if task.join("handoff.lock").exists() {
         fs::File::open(task.join("handoff.lock")).context("HTTP migration is still running")?;
     }

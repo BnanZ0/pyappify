@@ -536,7 +536,7 @@ pub async fn run() {
         .get(1)
         .is_some_and(|arg| arg == "--http-handoff")
     {
-        mirror::http::handoff::run().await;
+        mirror::http::handoff::run();
         return;
     }
     if let Some(result) = frozen::packaging::try_run(&command_line_args) {

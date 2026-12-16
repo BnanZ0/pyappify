@@ -66,58 +66,57 @@ impl Fixture {
 }
 
 #[cfg(windows)]
-#[tokio::test]
-async fn windows_probe_requires_a_surviving_bundled_interpreter_without_app_signals() {
-    use crate::extensions::process_job::ProcessJob;
+fn pending_handoff() -> Fixture {
     let f = Fixture::new();
     let root = &f.0;
-    let signed = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
     let staged = root.join(TASK_DIR).join("staged");
-    fs::create_dir_all(&staged).unwrap();
-    fs::copy(&signed, root.join(EXE)).unwrap();
-    fs::copy(&signed, staged.join(EXE)).unwrap();
-    // Use a signed Windows executable as a controllable interpreter stand-in.
-    let python = root.join(BASE).join("python");
-    fs::create_dir_all(&python).unwrap();
-    fs::copy(&signed, python.join("pythonw.exe")).unwrap();
-    fs::write(root.join(COMMANDS[0]), "@exit /b 1\r\n").unwrap();
-    let job = ProcessJob::new().unwrap();
-    let err = handoff::probe(root, &job).await.unwrap_err();
-    assert!(err.to_string().contains("exited before startup"), "{err:#}");
-    assert!(staged.join(EXE).is_file());
-    fs::write(root.join(COMMANDS[0]), concat!(
-        "@echo off\r\n",
-        "cd /d \"%SystemRoot%\"\r\n",
-        "start \"\" /b \"%~dp0data\\apps\\ok-nte\\python\\pythonw.exe\" /d /c \"ping -n 3 127.0.0.1 >nul\"\r\n",
-        "ping -n 5 127.0.0.1 >nul\r\n"
-    )).unwrap();
-    let err = handoff::probe(root, &job).await.unwrap_err();
-    assert!(err.to_string().contains("Bundled Python exited"), "{err:#}");
-    assert!(staged.join(EXE).is_file());
-    job.wait_empty().await.unwrap();
-    fs::write(
-        root.join(COMMANDS[0]),
-        concat!(
-            "@echo off\r\n",
-            "cd /d \"%SystemRoot%\"\r\n",
-            "start \"\" /b \"%~dp0data\\apps\\ok-nte\\python\\pythonw.exe\" /d /c \"ping -n 25 127.0.0.1 >nul\"\r\n"
-        ),
-    )
-    .unwrap();
-    handoff::probe(root, &job).await.unwrap();
-    assert!(!staged.join(EXE).exists());
-    assert!(root.join(EXE).is_file());
-    job.terminate().unwrap();
-    job.wait_empty().await.unwrap();
+    fs::create_dir_all(root.join(BASE)).unwrap();
+    fs::create_dir_all(staged.join(BASE)).unwrap();
+    fs::write(root.join(BASE).join("app.json"), b"frozen").unwrap();
+    fs::write(staged.join(BASE).join("app.json"), b"http").unwrap();
+    let mut transaction = InstallTransaction::new(root, "ok-nte").unwrap();
+    transaction.replace(BASE).unwrap();
+    transaction.apply_preparation("frozen", || false).unwrap();
+    f
 }
 
 #[cfg(windows)]
 #[test]
-fn invalid_signature_cannot_authorize_a_launcher() {
-    let f = Fixture::new();
-    let exe = f.0.join(EXE);
-    fs::write(&exe, b"not a PE file").unwrap();
-    assert!(handoff::verify_signer(&exe, &exe).is_err());
+fn direct_launch_commits_even_when_the_new_program_exits_with_error() {
+    let f = pending_handoff();
+    let root = &f.0;
+    // Signed system executable which exits with a usage error without arguments.
+    // No CMD file, Python interpreter or application handshake is present.
+    let signed = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/where.exe");
+    fs::copy(&signed, root.join(EXE)).unwrap();
+    fs::copy(&signed, root.join(TASK_DIR).join("staged").join(EXE)).unwrap();
+    let mut child = handoff::execute(root, b"commit".as_slice()).unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(root.join(EXE).is_file());
+    assert!(!root.join(TASK_DIR).exists());
+    assert!(!tx::recover(root).unwrap());
+    assert_eq!(fs::read(root.join(BASE).join("app.json")).unwrap(), b"http");
+}
+
+#[cfg(windows)]
+#[test]
+fn invalid_signature_rolls_back_before_launcher_replacement() {
+    let f = pending_handoff();
+    let root = &f.0;
+    fs::write(root.join(EXE), b"old launcher").unwrap();
+    fs::write(
+        root.join(TASK_DIR).join("staged").join(EXE),
+        b"not a PE file",
+    )
+    .unwrap();
+    let err = handoff::execute(root, b"commit".as_slice()).unwrap_err();
+    assert!(err.to_string().contains("signature"), "{err:#}");
+    assert_eq!(fs::read(root.join(EXE)).unwrap(), b"old launcher");
+    assert_eq!(
+        fs::read(root.join(BASE).join("app.json")).unwrap(),
+        b"frozen"
+    );
+    assert!(!root.join(TASK_DIR).exists());
 }
 
 #[cfg(windows)]

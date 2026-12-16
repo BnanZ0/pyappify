@@ -1,7 +1,7 @@
 //! The worker is a temporary copy of the signed bridge. The old root EXE remains
-//! the recovery entry point until the bundled Python interpreter survives startup.
+//! the recovery entry point until the signed upstream launcher replaces it.
 use super::*;
-use crate::extensions::{file_operations, install_transaction as tx, process_job::ProcessJob};
+use crate::extensions::{file_operations, install_transaction as tx};
 use std::{
     env,
     io::Write,
@@ -9,9 +9,9 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use windows_sys::Win32::{
-    System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED},
+    System::Threading::CREATE_NO_WINDOW,
     UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR},
 };
 
@@ -98,69 +98,21 @@ pub(super) async fn start(root: &Path, archive: &Path, downloaded: bool) -> Resu
     anyhow::bail!("HTTP handoff timed out")
 }
 
-// The native CMD uses "start" for pythonw, so its exit status cannot establish
-// readiness. Only accept the bundled interpreter launched by this job.
-async fn observe_python(root: &Path, job: &ProcessJob) -> Result<()> {
-    let python = root.join(BASE).join("python").canonicalize()?;
-    let interpreter = loop {
-        ensure!(!job.is_empty()?, "HTTP app exited before startup completed");
-        let mut processes = sysinfo::System::new();
-        crate::utils::process::refresh_process_exes(&mut processes);
-        let mut found = None;
-        for (pid, process) in processes.processes() {
-            let Some(exe) = process.exe() else { continue };
-            if !exe.file_name().is_some_and(|name| {
-                name.eq_ignore_ascii_case("pythonw.exe") || name.eq_ignore_ascii_case("python.exe")
-            }) {
-                continue;
-            }
-            if let Some(member) = job.member(pid.as_u32())? {
-                if exe.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&python) {
-                    found = Some(member);
-                    break;
-                }
-            }
-        }
-        if let Some(member) = found {
-            break member;
-        }
-        sleep(Duration::from_millis(250)).await;
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-    loop {
-        ensure!(
-            interpreter.running(),
-            "Bundled Python exited during startup"
-        );
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(());
-        }
-        sleep(Duration::from_millis(250)).await;
-    }
-}
-
-pub(super) async fn probe(root: &Path, job: &ProcessJob) -> Result<()> {
+fn replace_launcher(root: &Path, input: impl io::Read) -> Result<()> {
+    use std::io::Read;
+    let mut message = Vec::new();
+    input.take(7).read_to_end(&mut message)?;
+    ensure!(
+        message == b"commit",
+        "Migration was not authorized by the running launcher"
+    );
     let next = safe_join(root, &format!("{TASK_DIR}/staged/{EXE}"))?;
-    verify_signer(&root.join(EXE), &next)?;
-    let mut cmd = tokio::process::Command::new(system("cmd.exe")?);
-    cmd.current_dir(root)
-        .args(["/d", "/c", r".\ok-nte.cmd"])
-        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-    let mut child = cmd.spawn()?;
-    if let Err(err) = job.attach_and_resume(&child) {
-        let _ = child.kill().await;
-        return Err(err.into());
-    }
-    timeout(Duration::from_secs(120), observe_python(root, job))
-        .await
-        .context("HTTP app startup timed out")??;
-    file_operations::replace_file(&next, &root.join(EXE), "Commit HTTP launcher", &|| false)?;
-    // The atomic EXE replacement is the point of no return. Never roll back
-    // the new body under a native launcher, even if cleanup fails.
-    Ok(())
+    let current = safe_join(root, EXE)?;
+    verify_signer(&current, &next)?;
+    file_operations::replace_file(&next, &current, "Commit HTTP launcher", &|| false)
 }
 
-async fn execute(root: &Path) -> Result<()> {
+pub(super) fn execute(root: &Path, input: impl io::Read) -> Result<std::process::Child> {
     ensure!(tx::replacement_pending(root), "Missing migration journal");
     let task = safe_join(root, TASK_DIR)?;
     let lock = fs::OpenOptions::new()
@@ -168,30 +120,33 @@ async fn execute(root: &Path) -> Result<()> {
         .create_new(true)
         .share_mode(0)
         .open(task.join("handoff.lock"))?;
-    let mut message = Vec::new();
-    use std::io::Read;
-    std::io::stdin().take(7).read_to_end(&mut message)?;
-    ensure!(
-        message == b"commit",
-        "Migration was not authorized by the running launcher"
-    );
-    let job = ProcessJob::new()?;
-    if let Err(error) = probe(root, &job).await {
-        let _ = job.terminate();
-        let _ = timeout(Duration::from_secs(10), job.wait_empty()).await;
+    if let Err(error) = replace_launcher(root, input) {
         drop(lock);
-        tx::recover(root)?;
+        tx::recover(root).context("Failed to restore the frozen installation")?;
         return Err(error);
     }
-    let release = job.release();
-    file_operations::atomic_write(&task.join("committed"), b"1")?;
+
+    // Replacing the root EXE commits the installation. Neither startup nor
+    // backup cleanup may roll the body back under the upstream launcher.
+    let marked = file_operations::atomic_write(&task.join("committed"), b"1");
     drop(lock);
-    tx::retire(root)?;
-    tx::cleanup(root)?;
-    release.context("The HTTP package is installed. Restart the application.")
+    let launched = Command::new(root.join(EXE))
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    if let Err(error) = marked
+        .and_then(|_| tx::retire(root))
+        .and_then(|_| tx::cleanup(root))
+    {
+        tracing::warn!("HTTP installation committed, backup cleanup failed: {error:#}");
+    }
+    launched.context(
+        "HTTP installation completed. If startup fails, run ok-nte.exe --repair or reinstall",
+    )
 }
 
-pub(crate) async fn run() {
+pub(crate) fn run() {
     let Ok(exe) = env::current_exe() else {
         return;
     };
@@ -201,7 +156,7 @@ pub(crate) async fn run() {
     let Some(root) = exe.parent() else {
         return;
     };
-    if let Err(err) = execute(root).await {
+    if let Err(err) = execute(root, io::stdin().lock()) {
         let message = format!("HTTP migration: {err:#}\nRestart ok-nte.exe.\0")
             .encode_utf16()
             .collect::<Vec<_>>();

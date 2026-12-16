@@ -1,5 +1,5 @@
 //! The worker is a temporary copy of the signed bridge. The old root EXE remains
-//! the recovery entry point until the new application has shown its main window.
+//! the recovery entry point until the bundled Python interpreter survives startup.
 use super::*;
 use crate::extensions::{file_operations, install_transaction as tx, process_job::ProcessJob};
 use std::{
@@ -98,32 +98,62 @@ pub(super) async fn start(root: &Path, archive: &Path, downloaded: bool) -> Resu
     anyhow::bail!("HTTP handoff timed out")
 }
 
+// The native CMD uses "start" for pythonw, so its exit status cannot establish
+// readiness. Only accept the bundled interpreter launched by this job.
+async fn observe_python(root: &Path, job: &ProcessJob) -> Result<()> {
+    let python = root.join(BASE).join("python").canonicalize()?;
+    let interpreter = loop {
+        ensure!(!job.is_empty()?, "HTTP app exited before startup completed");
+        let mut processes = sysinfo::System::new();
+        crate::utils::process::refresh_process_exes(&mut processes);
+        let mut found = None;
+        for (pid, process) in processes.processes() {
+            let Some(exe) = process.exe() else { continue };
+            if !exe.file_name().is_some_and(|name| {
+                name.eq_ignore_ascii_case("pythonw.exe") || name.eq_ignore_ascii_case("python.exe")
+            }) {
+                continue;
+            }
+            if let Some(member) = job.member(pid.as_u32())? {
+                if exe.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&python) {
+                    found = Some(member);
+                    break;
+                }
+            }
+        }
+        if let Some(member) = found {
+            break member;
+        }
+        sleep(Duration::from_millis(250)).await;
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        ensure!(
+            interpreter.running(),
+            "Bundled Python exited during startup"
+        );
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+}
+
 pub(super) async fn probe(root: &Path, job: &ProcessJob) -> Result<()> {
     let next = safe_join(root, &format!("{TASK_DIR}/staged/{EXE}"))?;
     verify_signer(&root.join(EXE), &next)?;
-    let nonce = format!("{:032x}", rand::random::<u128>());
-    let ready = root.join(TASK_DIR).join(&nonce);
     let mut cmd = tokio::process::Command::new(system("cmd.exe")?);
     cmd.current_dir(root)
         .args(["/d", "/c", r".\ok-nte.cmd"])
-        .env("OK_NTE_HTTP_PROBE", &nonce)
-        .env("OK_NTE_HTTP_WORKER", std::process::id().to_string())
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     let mut child = cmd.spawn()?;
     if let Err(err) = job.attach_and_resume(&child) {
         let _ = child.kill().await;
         return Err(err.into());
     }
-    timeout(Duration::from_secs(120), async {
-        tokio::select! {
-            empty = job.wait_empty() => {
-                empty?;
-                anyhow::bail!("HTTP app exited before startup completed")
-            },
-            _ = async { while !ready.is_file() { sleep(Duration::from_millis(200)).await; } } => Ok::<_,anyhow::Error>(())
-        }
-    }).await.context("HTTP app startup timed out")??;
-    ensure!(!job.is_empty()?, "HTTP application stopped during launch");
+    timeout(Duration::from_secs(120), observe_python(root, job))
+        .await
+        .context("HTTP app startup timed out")??;
     file_operations::replace_file(&next, &root.join(EXE), "Commit HTTP launcher", &|| false)?;
     // The atomic EXE replacement is the point of no return. Never roll back
     // the new body under a native launcher, even if cleanup fails.
@@ -183,5 +213,33 @@ pub(crate) async fn run() {
                 MB_ICONERROR,
             );
         }
+    }
+    // Windows locks this image until exit. Only remove the exact worker copy,
+    // even if another migration starts before the cleanup process runs.
+    if let (Ok(shell), Ok(hash)) = (
+        system(r"WindowsPowerShell\v1.0\powershell.exe"),
+        File::open(&exe)
+            .map_err(anyhow::Error::from)
+            .and_then(digest),
+    ) {
+        let _ = Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r#"
+                $p = [Diagnostics.Process]::GetProcessById([int]$env:BRIDGE_PID) 2>$null
+                if ($p) { $p.WaitForExit() }
+                if ((Get-FileHash -LiteralPath $env:BRIDGE_WORKER).Hash -eq $env:BRIDGE_HASH) {
+                    Remove-Item -LiteralPath $env:BRIDGE_WORKER
+                }
+            "#,
+            ])
+            .env("BRIDGE_PID", std::process::id().to_string())
+            .env("BRIDGE_WORKER", exe)
+            .env("BRIDGE_HASH", hash)
+            .env_remove("PSModulePath")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }

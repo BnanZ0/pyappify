@@ -1,4 +1,4 @@
-//! Own only an installation command and its descendants; never application processes.
+//! Own an installation command and its descendants until completion or handoff.
 use std::{
     io,
     mem::{size_of, zeroed},
@@ -6,18 +6,22 @@ use std::{
 };
 use tokio::process::Child;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
         },
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-            TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
-        Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+        Threading::{
+            OpenProcess, OpenThread, ResumeThread, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
+        },
     },
 };
 
@@ -94,6 +98,28 @@ impl ProcessJob {
         Err(io::Error::other("Suspended command thread was not found"))
     }
 
+    /// Pin the actual child handle. A shell, a sibling process or a reused PID
+    /// must not keep a failed application probe alive.
+    pub(crate) fn member(&self, pid: u32) -> io::Result<Option<JobMember>> {
+        unsafe {
+            let raw = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if raw.is_null() {
+                // The process may have exited since the snapshot.
+                return Ok(None);
+            }
+            let handle = Handle(raw);
+            let mut member = 0;
+            if IsProcessInJob(raw, self.0 .0, &mut member) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok((member != 0).then_some(JobMember(handle)))
+        }
+    }
+
     /// A verified first launch may continue after the migration worker exits.
     pub(crate) fn release(&self) -> io::Result<()> {
         unsafe {
@@ -141,5 +167,13 @@ impl ProcessJob {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         Ok(())
+    }
+}
+
+pub(crate) struct JobMember(Handle);
+
+impl JobMember {
+    pub(crate) fn running(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0 .0, 0) == WAIT_TIMEOUT }
     }
 }

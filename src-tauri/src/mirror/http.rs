@@ -82,11 +82,14 @@ impl Package {
                 && self.version == target,
             "Wrong HTTP package identity"
         );
+        // Upstream uses stable when the optional channel field is omitted.
+        let sources = self.update["sources"]
+            .as_array()
+            .context("Missing HTTP sources")?;
         ensure!(
-            self.update["sources"]
-                == serde_json::json!([
-                    {"type":"mirrorchyan","rid":"ok-nte-zip","channel":"stable"}
-                ]),
+            matches!(sources.as_slice(), [source]
+            if source["type"] == "mirrorchyan" && source["rid"] == "ok-nte-zip"
+                && source.get("channel").is_none_or(|v| v == "stable")),
             "Unexpected HTTP update source"
         );
         for path in [

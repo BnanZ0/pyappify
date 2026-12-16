@@ -67,7 +67,7 @@ impl Fixture {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn windows_probe_commits_only_after_a_live_cmd_acknowledges() {
+async fn windows_probe_requires_a_surviving_bundled_interpreter_without_app_signals() {
     use crate::extensions::process_job::ProcessJob;
     let f = Fixture::new();
     let root = &f.0;
@@ -76,18 +76,31 @@ async fn windows_probe_commits_only_after_a_live_cmd_acknowledges() {
     fs::create_dir_all(&staged).unwrap();
     fs::copy(&signed, root.join(EXE)).unwrap();
     fs::copy(&signed, staged.join(EXE)).unwrap();
+    // Use a signed Windows executable as a controllable interpreter stand-in.
+    let python = root.join(BASE).join("python");
+    fs::create_dir_all(&python).unwrap();
+    fs::copy(&signed, python.join("pythonw.exe")).unwrap();
     fs::write(root.join(COMMANDS[0]), "@exit /b 1\r\n").unwrap();
     let job = ProcessJob::new().unwrap();
     let err = handoff::probe(root, &job).await.unwrap_err();
     assert!(err.to_string().contains("exited before startup"), "{err:#}");
     assert!(staged.join(EXE).is_file());
+    fs::write(root.join(COMMANDS[0]), concat!(
+        "@echo off\r\n",
+        "cd /d \"%SystemRoot%\"\r\n",
+        "start \"\" /b \"%~dp0data\\apps\\ok-nte\\python\\pythonw.exe\" /d /c \"ping -n 3 127.0.0.1 >nul\"\r\n",
+        "ping -n 5 127.0.0.1 >nul\r\n"
+    )).unwrap();
+    let err = handoff::probe(root, &job).await.unwrap_err();
+    assert!(err.to_string().contains("Bundled Python exited"), "{err:#}");
+    assert!(staged.join(EXE).is_file());
+    job.wait_empty().await.unwrap();
     fs::write(
         root.join(COMMANDS[0]),
         concat!(
             "@echo off\r\n",
             "cd /d \"%SystemRoot%\"\r\n",
-            "echo ok > \"%~dp0.pyappify-update\\%OK_NTE_HTTP_PROBE%\"\r\n",
-            "powershell.exe -NoProfile -Command \"Start-Sleep -Seconds 10\"\r\n"
+            "start \"\" /b \"%~dp0data\\apps\\ok-nte\\python\\pythonw.exe\" /d /c \"ping -n 25 127.0.0.1 >nul\"\r\n"
         ),
     )
     .unwrap();
@@ -163,6 +176,19 @@ fn route_only_unambiguous_full_archives() {
     ] {
         assert!(classify(&f.zip(&entries), "ok-nte").is_err());
     }
+}
+
+#[test]
+fn upstream_default_channel_is_stable() {
+    let f = Fixture::new();
+    let path = f.package(|meta| {
+        meta["update"]["sources"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("channel");
+    });
+    let zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    extract(zip, &f.0, "v2.0.0").unwrap();
 }
 
 #[test]

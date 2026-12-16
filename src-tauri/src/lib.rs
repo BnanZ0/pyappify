@@ -531,6 +531,14 @@ async fn show_main_window(window: tauri::Window) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub async fn run() {
     let command_line_args = env::args().collect::<Vec<_>>();
+    #[cfg(windows)]
+    if command_line_args
+        .get(1)
+        .is_some_and(|arg| arg == "--http-handoff")
+    {
+        mirror::http::handoff::run().await;
+        return;
+    }
     if let Some(result) = frozen::packaging::try_run(&command_line_args) {
         if let Err(error) = result {
             eprintln!("{error:#}");

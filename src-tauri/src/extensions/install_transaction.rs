@@ -299,6 +299,9 @@ fn validate_journal(journal: &Journal) -> Result<()> {
             relative(path)?;
             if !within(path, TASK_DIR)
                 && !within(path, &format!("{base}/working"))
+                && !(app_name == "ok-nte"
+                    && matches!(path.as_str(), "ok-nte.cmd" | "ok-nte-updater.cmd")
+                    && matches!(action, Action::Move { .. }))
                 && ![
                     "data".into(),
                     "data/apps".into(),
@@ -622,6 +625,10 @@ pub fn recover(root: &Path) -> Result<bool> {
     let task = safe_join(root, TASK_DIR)?;
     if !task.exists() {
         return Ok(false);
+    }
+    // The detached migration worker holds this file exclusively through the probe.
+    if task.join("handoff.lock").exists() {
+        fs::File::open(task.join("handoff.lock")).context("HTTP migration is still running")?;
     }
     if task.join("committed").exists() {
         if let Err(error) = retire(root) {

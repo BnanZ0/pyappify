@@ -50,7 +50,6 @@ impl ZipInput {
         &self,
         app: &crate::app::App,
         target: &str,
-        baseline: Option<&str>,
         api: &Api,
         release: Option<&Release>,
     ) -> Result<Release> {
@@ -68,7 +67,7 @@ impl ZipInput {
                 progress(&app.name, "downloaded", total, Some(total));
                 Ok(release.clone())
             }
-            Self::Temporary(path) => download(app, target, baseline, path, api, release).await,
+            Self::Temporary(path) => download(app, target, path, api, release).await,
         }
     }
 }
@@ -147,7 +146,6 @@ pub fn progress(app: &str, phase: &str, downloaded: u64, total: Option<u64>) {
 pub(super) async fn download(
     app: &crate::app::App,
     target: &str,
-    baseline: Option<&str>,
     destination: &Path,
     api: &Api,
     known_release: Option<&Release>,
@@ -156,12 +154,10 @@ pub(super) async fn download(
         let release = if attempt == 0 {
             match known_release {
                 Some(release) => release.clone(),
-                None => {
-                    crate::extensions::cancellation::wait(&app.name, api.lookup(baseline)).await??
-                }
+                None => crate::extensions::cancellation::wait(&app.name, api.lookup()).await??,
             }
         } else {
-            crate::extensions::cancellation::wait(&app.name, api.lookup(baseline)).await??
+            crate::extensions::cancellation::wait(&app.name, api.lookup()).await??
         };
         if release.version_name != target {
             bail!("The latest release changed. Check for updates again.");
@@ -257,7 +253,7 @@ pub(super) fn local_zip_release() -> Result<Option<(PathBuf, Release)>> {
             version_name: version,
             url: None,
             release_note: "Local ZIP test".into(),
-            sha256: None,
+            sha256: std::env::var("PYAPPIFY_LOCAL_ZIP_SHA256").ok(),
         },
     )))
 }

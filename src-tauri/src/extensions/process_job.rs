@@ -94,6 +94,23 @@ impl ProcessJob {
         Err(io::Error::other("Suspended command thread was not found"))
     }
 
+    /// A verified first launch may continue after the migration worker exits.
+    pub(crate) fn release(&self) -> io::Result<()> {
+        unsafe {
+            let limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+            if SetInformationJobObject(
+                self.0 .0,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn terminate(&self) -> io::Result<()> {
         if unsafe { TerminateJobObject(self.0 .0, 1) } == 0 {
             Err(io::Error::last_os_error())
@@ -102,25 +119,27 @@ impl ProcessJob {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> io::Result<bool> {
+        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+        if unsafe {
+            QueryInformationJobObject(
+                self.0 .0,
+                JobObjectBasicAccountingInformation,
+                &mut accounting as *mut _ as _,
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(accounting.ActiveProcesses == 0)
+    }
+
     pub(crate) async fn wait_empty(&self) -> io::Result<()> {
-        loop {
-            let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
-            if unsafe {
-                QueryInformationJobObject(
-                    self.0 .0,
-                    JobObjectBasicAccountingInformation,
-                    &mut accounting as *mut _ as _,
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    std::ptr::null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if accounting.ActiveProcesses == 0 {
-                return Ok(());
-            }
+        while !self.is_empty()? {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        Ok(())
     }
 }

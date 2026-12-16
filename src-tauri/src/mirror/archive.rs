@@ -80,17 +80,7 @@ pub(crate) fn plan_installation(
     Ok((transaction, backup))
 }
 
-/// Inspect a downloaded response before choosing the incremental or full route.
-pub(crate) fn is_incremental(archive_path: &Path) -> Result<bool> {
-    let mut archive = zip::ZipArchive::new(fs::File::open(archive_path)?)?;
-    let incremental = match archive.by_name("changes.json") {
-        Ok(_) => Ok(true),
-        Err(zip::result::ZipError::FileNotFound) => Ok(false),
-        Err(error) => Err(error.into()),
-    };
-    incremental
-}
-
+#[cfg(test)]
 pub(crate) fn prepare_incremental(
     archive_path: &Path,
     root: &Path,

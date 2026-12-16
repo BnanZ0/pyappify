@@ -45,18 +45,7 @@ pub async fn latest(app: &crate::app::App) -> Result<Release> {
     if let Some((_, release)) = local_zip_release()? {
         return Ok(release);
     }
-    let current_version =
-        if app.installed && app.installed_source() == super::UpdateSource::Mirrorchyan {
-            Some(
-                crate::frozen::program_files::ProgramFiles::read(
-                    &crate::utils::path::get_app_working_dir_path(&app.name),
-                )?
-                .version,
-            )
-        } else {
-            None
-        };
-    Api::new(app)?.lookup(current_version.as_deref()).await
+    Api::new(app)?.lookup().await
 }
 
 pub(super) struct Api {
@@ -98,7 +87,30 @@ impl Api {
         }
         Ok(())
     }
-    pub async fn lookup(&self, current_version: Option<&str>) -> Result<Release> {
+    fn full_url(&self, include_platform: bool) -> Result<reqwest::Url> {
+        let mut url = reqwest::Url::parse(&format!(
+            "https://mirrorchyan.com/api/resources/{}/latest",
+            self.resource_id
+        ))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("channel", &self.channel)
+                .append_pair("user_agent", "PyAppify");
+            // A frozen baseline can yield an unusable delta across the HTTP cutover.
+            if let Some(cdk) = self.cdk.as_deref() {
+                query.append_pair("cdk", cdk);
+            }
+            if include_platform {
+                query
+                    .append_pair("os", "win")
+                    .append_pair("arch", self.arch);
+            }
+        }
+        Ok(url)
+    }
+
+    pub async fn lookup(&self) -> Result<Release> {
         #[cfg(debug_assertions)]
         if let Some((_, release)) = local_zip_release()? {
             return Ok(release);
@@ -107,29 +119,7 @@ impl Api {
         // exact launcher platform first, then retry that generic resource on code 8001.
         for include_platform in [true, false] {
             // Never attach reqwest errors: they can contain the CDK-bearing request URL.
-            let mut url = reqwest::Url::parse(&format!(
-                "https://mirrorchyan.com/api/resources/{}/latest",
-                self.resource_id
-            ))?;
-            {
-                let mut query = url.query_pairs_mut();
-                query
-                    .append_pair("channel", &self.channel)
-                    .append_pair("user_agent", "PyAppify");
-                // Omit the baseline entirely to request a complete package. v0.0.0
-                // can itself be a recorded server baseline and is not a safe sentinel.
-                if let Some(version) = current_version {
-                    query.append_pair("current_version", version);
-                }
-                if let Some(cdk) = self.cdk.as_deref() {
-                    query.append_pair("cdk", cdk);
-                }
-                if include_platform {
-                    query
-                        .append_pair("os", "win")
-                        .append_pair("arch", self.arch);
-                }
-            }
+            let url = self.full_url(include_platform)?;
             let response = self
                 .client
                 .get(url)
@@ -192,4 +182,25 @@ pub fn newer(release: &Release, current: Option<&str>) -> bool {
                 == Some(std::cmp::Ordering::Greater)
         })
         .unwrap_or(true)
+}
+
+#[test]
+fn full_queries_have_no_baseline_with_or_without_platform() {
+    let api = Api {
+        client: reqwest::Client::new(),
+        resource_id: "ok-nte-zip".into(),
+        cdk: Some("test".into()),
+        channel: "stable".into(),
+        arch: "x64",
+    };
+    for platform in [true, false] {
+        let url = api.full_url(platform).unwrap();
+        let params = url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert!(!params.contains_key("current_version"));
+        assert_eq!(params["channel"], "stable");
+        assert_eq!(params.contains_key("os"), platform);
+        assert_eq!(params.contains_key("arch"), platform);
+    }
 }

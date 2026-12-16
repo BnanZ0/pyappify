@@ -42,3 +42,4 @@ pub(crate) mod service;
 pub mod archive;
 
 pub(crate) mod installation;
+pub(crate) mod http;

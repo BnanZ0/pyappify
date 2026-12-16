@@ -278,7 +278,7 @@ test('Mirror settings renders the original information and error Alert text', as
         const settings = [...f.container.querySelectorAll('button')].find(button => button.querySelector('[data-testid="SettingsIcon"]'));
         await act(async () => settings.click());
         const info = [...f.container.querySelectorAll('.MuiAlert-message')].map(element => element.textContent);
-        assert.ok(info.some(text => text.includes('Download complete or incremental updates through MirrorChyan. Save a CDK to install updates.')), 'Mirror information must be visible');
+        assert.ok(info.some(text => text.includes('Download complete updates through MirrorChyan. Save a CDK to install updates.')), 'Mirror information must be visible');
         assert.ok(info.includes('Could not update MirrorChyan settings.'), 'Mirror error text must be visible');
     } finally {await f.dispose();}
 });

@@ -1,4 +1,4 @@
-//! Mirror ZIP operations: one full installation route and a separate delta plan.
+//! Only complete ZIPs can safely span the frozen to HTTP transition.
 use super::{
     api::{self, Release},
     archive, service, UpdateSource,
@@ -72,12 +72,6 @@ pub(super) async fn install_zip(
     if crate::git::compare_version_tags(version, version).is_none() {
         return Err(crate::err!("Invalid MirrorChyan version"));
     }
-    let current_version =
-        if previous.installed && previous.installed_source() == UpdateSource::Mirrorchyan {
-            old_program.as_ref().map(|program| program.version.clone())
-        } else {
-            None
-        };
     let zip_input = match local_input {
         Some(input) => input,
         None => {
@@ -106,62 +100,7 @@ pub(super) async fn install_zip(
         initial_release,
         started: Instant::now(),
     };
-    let result: Result<()> = async {
-        if let Some(current_version) = current_version.filter(|current| current != version) {
-            super::download::progress(app_name, "downloading", 0, None);
-            let release = request
-                .zip_input
-                .acquire(
-                    &request.previous,
-                    version,
-                    Some(&current_version),
-                    &request.api,
-                    None,
-                )
-                .await?;
-            let archive_path = request.zip_input.path().to_path_buf();
-            let incremental =
-                task::spawn_blocking(move || archive::is_incremental(&archive_path)).await??;
-            if !incremental {
-                // The server chose a full response for a baseline request. Reuse
-                // those bytes; no second download or second backup is needed.
-                return install_full(&request, old_program, Some(release)).await;
-            }
-            let (archive_path, install_root, name, rid, target) = (
-                request.zip_input.path().to_path_buf(),
-                request.root.clone(),
-                request.app_name.clone(),
-                request.resource_id.clone(),
-                request.version.clone(),
-            );
-            super::download::progress(app_name, "extracting", 0, None);
-            let prepared = task::spawn_blocking(move || {
-                archive::prepare_incremental(
-                    &archive_path,
-                    &install_root,
-                    &package::Expected {
-                        app_name: &name,
-                        resource_id: &rid,
-                        version: &target,
-                    },
-                    app_operation_cancelled,
-                )
-            })
-            .await?;
-            match prepared {
-                Ok(prepared) => return commit_zip(&request, prepared, release).await,
-                Err(error) if error.is::<archive::NeedsFullPackage>() => {
-                    emit_info!(
-                        app_name,
-                        "The ZIP baseline no longer matches. Downloading a complete package."
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        install_full(&request, old_program, None).await
-    }
-    .await;
+    let result = install_full(&request, old_program).await;
     if let Some(temporary) = request.zip_input.temporary_path() {
         let temporary = temporary.to_path_buf();
         let name = app_name.to_string();
@@ -209,14 +148,37 @@ pub(super) async fn install_zip(
     }
 }
 
-/// Fresh installs, source switches, reinstalls and delta fallback all come here.
+/// Fresh installs, source switches, and reinstalls all come here.
 async fn install_full(
     request: &ZipInstallation,
     old_program: Option<program_files::ProgramFiles>,
-    downloaded: Option<Release>,
 ) -> Result<()> {
     request.check_active().await?;
     super::download::progress(&request.app_name, "preparing", 0, None);
+    super::download::progress(&request.app_name, "downloading", 0, None);
+    let release = request
+        .zip_input
+        .acquire(
+            &request.previous,
+            &request.version,
+            &request.api,
+            request.initial_release.as_ref(),
+        )
+        .await?;
+    let archive_path = request.zip_input.path().to_path_buf();
+    let app = request.app_name.clone();
+    let route = task::spawn_blocking(move || super::http::classify(&archive_path, &app)).await??;
+    request.check_active().await?;
+    if route == super::http::Format::Http {
+        return super::http::migrate(
+            &request.root,
+            request.zip_input.path(),
+            &request.previous,
+            &request.resource_id,
+            &release,
+        )
+        .await;
+    }
     let (root, name, rollback) = (
         request.root.clone(),
         request.app_name.clone(),
@@ -232,22 +194,6 @@ async fn install_full(
         &request.app_name,
         "Existing working directory was backed up for the complete ZIP."
     );
-    let release = match downloaded {
-        Some(release) => release,
-        None => {
-            super::download::progress(&request.app_name, "downloading", 0, None);
-            request
-                .zip_input
-                .acquire(
-                    &request.previous,
-                    &request.version,
-                    None,
-                    &request.api,
-                    request.initial_release.as_ref(),
-                )
-                .await?
-        }
-    };
     super::download::progress(&request.app_name, "extracting", 0, None);
     let (archive_path, root, name, rid, target) = (
         request.zip_input.path().to_path_buf(),

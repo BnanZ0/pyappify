@@ -63,7 +63,7 @@ pub(crate) async fn setup(app_name: &str, profile_name: &str, app: App) -> Resul
     }
     let api = super::api::Api::new(&app)?;
     api.require_cdk()?;
-    let release = match crate::extensions::cancellation::wait(app_name, api.lookup(None))
+    let release = match crate::extensions::cancellation::wait(app_name, api.lookup())
         .await
         .map_err(anyhow::Error::from)
         .and_then(|value| value)
